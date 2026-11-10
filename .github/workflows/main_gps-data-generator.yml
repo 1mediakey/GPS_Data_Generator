@@ -12,7 +12,7 @@ on:
 
 env:
   AZURE_FUNCTIONAPP_PACKAGE_PATH: '.' 
-  PYTHON_VERSION: '3.11' # WICHTIG: Auf 3.11 geändert (stabil für numpy/pandas)
+  PYTHON_VERSION: '3.11'
 
 jobs:
   build:
@@ -29,7 +29,6 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      # WICHTIG: Pakete werden direkt in .python_packages installiert (Azure liest das automatisch)
       - name: 'Install dependencies'
         shell: bash
         run: |
@@ -37,13 +36,16 @@ jobs:
           pip install -r requirements.txt --target=".python_packages/lib/site-packages"
 
       - name: Zip artifact for deployment
-        run: zip release.zip ./* -r -x "venv/*" -x ".git/*"
+        # WICHTIG: '.' statt './*', damit auch versteckte Ordner wie .python_packages erfasst werden
+        run: zip release.zip . -r -x "venv/*" -x ".git/*" -x ".github/*"
 
       - name: Upload artifact for deployment job
         uses: actions/upload-artifact@v4
         with:
           name: python-app
           path: release.zip
+          # WICHTIG: Versteckte Dateien/Ordner explizit erlauben
+          include-hidden-files: true
 
   deploy:
     runs-on: ubuntu-latest
@@ -77,6 +79,5 @@ jobs:
           app-name: 'GPS-Data-Generator'
           slot-name: 'Production'
           package: ${{ env.AZURE_FUNCTIONAPP_PACKAGE_PATH }}
-          # Wir schalten Oryx ab, da wir die Pakete bereits in GitHub gebaut haben
           scm-do-build-during-deployment: false
           enable-oryx-build: false
