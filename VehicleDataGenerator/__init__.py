@@ -29,8 +29,11 @@ import os
 # Wichtig: matplotlib braucht ein beschreibbares Konfig-Verzeichnis
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/mpl")
 
+import gc
 import io
 import math
+import shutil
+import time
 import logging
 import random
 import tempfile
@@ -57,13 +60,16 @@ CONTAINER_NAME       = os.environ.get("CONTAINER_NAME",       "datalakecars")
 FUNCTION_NAME        = os.environ.get("FUNCTION_NAME",        "VehicleDataGenerator")
 
 # Optionaler Fallback, falls keine Managed Identity verfügbar ist:
-CONNECTION_STRING    = os.environ.get("AZURE_STORAGE_CONNECTION_STRING", "DefaultEndpointsProtocol=https;AccountName=mhstorage1337;AccountKey=HW0tz8yiH9YYcqhSi/R7u8TkOfR9oTa5q5z9U/FF2om4nvkb5ALSsrKXTwZ3WANHdAZDE6J4JJEy+ASt1UERQg==;EndpointSuffix=core.windows.net")
+CONNECTION_STRING    = os.environ.get("AZURE_STORAGE_CONNECTION_STRING", "")
 
 # Simulationsparameter (können in main() überschrieben werden)
 DEFAULT_SEED          = int(os.environ.get("SIM_SEED", "42"))
 DEFAULT_NUM_VEHICLES  = int(os.environ.get("NUM_VEHICLES", "5"))
 DEFAULT_NUM_DAYS      = int(os.environ.get("NUM_DAYS", "1"))
 DEFAULT_TRIPS_PER_DAY = int(os.environ.get("TRIPS_PER_DAY", "3"))
+# Anzahl Läufe pro Ausführung (Seeds SIM_SEED, SIM_SEED+1, ...) und Zeitbudget
+DEFAULT_NUM_RUNS     = int(os.environ.get("NUM_RUNS", "1"))
+TIME_BUDGET_S        = int(os.environ.get("TIME_BUDGET_S", "420"))
 
 
 # ===========================================================================
@@ -323,11 +329,11 @@ def run_simulation(seed: int,
     trip_counter = 0
 
     for v in range(num_vehicles):
-        vehicle_id = f"V{(v + 1):03d}"
+        vehicle_id = f"S{seed}-V{(v + 1):03d}"
         for d in range(num_days):
             for _ in range(trips_per_day):
                 trip_counter += 1
-                trip_id = f"T{trip_counter:06d}"
+                trip_id = f"S{seed}-T{trip_counter:06d}"
                 route = routes[rng.randint(0, len(routes) - 1)]
                 profile = profiles[rng.randint(0, len(profiles) - 1)]
                 start_ts = base_date + timedelta(
@@ -376,6 +382,8 @@ def generate_map(routes: List[Route], points_df: pd.DataFrame, output_path: str)
         ys = [wp[1] for wp in route.waypoints] + [route.waypoints[0][1]]
         ax.plot(xs, ys, "--", lw=1, color="gray", alpha=0.6,
                 label=f"{route.route_id} {route.name}")
+    if len(points_df) > 100_000:
+        points_df = points_df.sample(100_000, random_state=0)
     if not points_df.empty:
         sc = ax.scatter(points_df["x_m"], points_df["y_m"],
                         c=points_df["speed_kmh"], cmap="viridis",
@@ -414,103 +422,127 @@ def upload_to_azure(local_path: str, blob_path: str) -> None:
 
 
 # ===========================================================================
+# EINEN LAUF ERZEUGEN UND HOCHLADEN
+# ===========================================================================
+TS_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _fmt_ts(series: pd.Series) -> pd.Series:
+    return pd.to_datetime(series, utc=True).dt.strftime(TS_FMT)
+
+
+def generate_run(seed: int, num_vehicles: int, num_days: int,
+                 trips_per_day: int, with_map: bool,
+                 upload_reference: bool) -> int:
+    """Simuliert einen Lauf (ein Seed) und lädt die Dateien nach Azure hoch."""
+    points, trips, routes = run_simulation(seed, num_vehicles, num_days, trips_per_day)
+    n_points, n_trips = len(points), len(trips)
+    logging.info(f"Seed {seed}: {n_points} Punkte, {n_trips} Fahrten simuliert")
+
+    tmpdir = tempfile.mkdtemp(prefix="vehsim_")
+    try:
+        # Wahrheitsdatei: alle Spalten; Rohdatei: nur 5 Spalten, OHNE trip_id/Limits
+        full_df = pd.DataFrame(points)
+        del points
+        full_df["ts"] = _fmt_ts(full_df["ts"])
+        raw_df = full_df[["vehicle_id", "ts", "x_m", "y_m", "speed_kmh"]].copy()
+        raw_df["x_m"] = raw_df["x_m"].round(3)
+        raw_df["y_m"] = raw_df["y_m"].round(3)
+        raw_df["speed_kmh"] = raw_df["speed_kmh"].round(2)
+
+        points_raw_path = os.path.join(tmpdir, "points_raw.csv")
+        points_truth_path = os.path.join(tmpdir, "points_truth.csv")
+        raw_df.to_csv(points_raw_path, index=False)
+        full_df.to_csv(points_truth_path, index=False)
+
+        trips_df = pd.DataFrame(trips)
+        if not trips_df.empty:
+            trips_df["start_ts"] = _fmt_ts(trips_df["start_ts"])
+            trips_df["end_ts"] = _fmt_ts(trips_df["end_ts"])
+        trips_path = os.path.join(tmpdir, "trips.csv")
+        trips_df.to_csv(trips_path, index=False)
+
+        map_path = os.path.join(tmpdir, "map.png")
+        if with_map:
+            try:
+                generate_map(routes, raw_df, map_path)
+            except Exception as e:  # pragma: no cover
+                logging.warning(f"Map generation failed: {e}")
+        del full_df, raw_df
+
+        run_prefix = f"raw/vehicle/points/run_{seed}"
+        uploads = [
+            (points_raw_path,   f"{run_prefix}/points_raw.csv"),
+            (points_truth_path, f"{run_prefix}/points_truth.csv"),
+            (trips_path,        f"{run_prefix}/trips.csv"),
+        ]
+        if with_map and os.path.exists(map_path):
+            uploads.append((map_path, f"{run_prefix}/map.png"))
+
+        if upload_reference:
+            seg_rows = []
+            for r in routes:
+                n = len(r.waypoints)
+                for i, limit in enumerate(r.limits):
+                    x0, y0 = r.waypoints[i]
+                    x1, y1 = r.waypoints[(i + 1) % n]
+                    seg_rows.append({
+                        "route_id": r.route_id, "segment_id": i,
+                        "x_start": x0, "y_start": y0,
+                        "x_end": x1, "y_end": y1, "limit_kmh": limit,
+                    })
+            seg_path = os.path.join(tmpdir, "route_segments.csv")
+            pd.DataFrame(seg_rows).to_csv(seg_path, index=False)
+            uploads.append((seg_path, "raw/vehicle/route_segments/route_segments.csv"))
+
+        failed = []
+        for local, remote in uploads:
+            try:
+                upload_to_azure(local, remote)
+            except Exception as e:
+                logging.error(f"Upload failed {local} -> {remote}: {e}")
+                failed.append(remote)
+        if failed:
+            raise RuntimeError(f"Upload fehlgeschlagen fuer: {failed}")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return n_points
+
+
+# ===========================================================================
 # FUNCTION ENTRY POINT
 # ===========================================================================
 def main(myTimer: func.TimerRequest) -> None:
+    started = time.time()
     logging.info(
-        f"[{FUNCTION_NAME}] Timer trigger fired at "
-        f"{datetime.now(timezone.utc).isoformat()}"
+        f"[{FUNCTION_NAME}] Start {datetime.now(timezone.utc).isoformat()} | "
+        f"Seeds {DEFAULT_SEED}..{DEFAULT_SEED + DEFAULT_NUM_RUNS - 1}, "
+        f"{DEFAULT_NUM_VEHICLES} Fahrzeuge x {DEFAULT_NUM_DAYS} Tage x "
+        f"{DEFAULT_TRIPS_PER_DAY} Fahrten pro Lauf"
     )
-
-    seed          = DEFAULT_SEED
-    num_vehicles  = DEFAULT_NUM_VEHICLES
-    num_days      = DEFAULT_NUM_DAYS
-    trips_per_day = DEFAULT_TRIPS_PER_DAY
-
-    # ---- 1) Simulation ----
-    points_truth, trips, routes = run_simulation(
-        seed, num_vehicles, num_days, trips_per_day
-    )
+    total_points, done = 0, []
+    run_secs = 0.0
+    for k in range(DEFAULT_NUM_RUNS):
+        # Zeitbudget: keinen neuen Lauf starten, wenn er das Timeout reissen koennte
+        if k > 0 and (time.time() - started) + run_secs > TIME_BUDGET_S:
+            logging.warning(
+                f"Zeitbudget erreicht, stoppe nach {len(done)} Laeufen. "
+                f"Naechster Seed waere {DEFAULT_SEED + k}.")
+            break
+        seed = DEFAULT_SEED + k
+        t_run = time.time()
+        total_points += generate_run(
+            seed, DEFAULT_NUM_VEHICLES, DEFAULT_NUM_DAYS, DEFAULT_TRIPS_PER_DAY,
+            with_map=(k == 0), upload_reference=(k == 0))
+        run_secs = max(run_secs, time.time() - t_run)
+        done.append(seed)
+        gc.collect()
     logging.info(
-        f"Simulation complete: {len(points_truth)} points, {len(trips)} trips"
-    )
+        f"[{FUNCTION_NAME}] Fertig: Seeds {done}, {total_points} Punkte gesamt, "
+        f"{time.time() - started:.0f}s")
 
-    tmpdir = tempfile.mkdtemp(prefix="vehsim_")
-    logging.info(f"Writing intermediate files to {tmpdir}")
 
-    # ---- 2) points_raw (OHNE trip_id, OHNE Limits) ----
-    raw_df = pd.DataFrame(points_truth)[
-        ["vehicle_id", "ts", "x_m", "y_m", "speed_kmh"]
-    ].copy()
-    raw_df["ts"] = pd.to_datetime(raw_df["ts"], utc=True).dt.strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
-    raw_df["x_m"] = raw_df["x_m"].round(3)
-    raw_df["y_m"] = raw_df["y_m"].round(3)
-    raw_df["speed_kmh"] = raw_df["speed_kmh"].round(2)
-    points_raw_path = os.path.join(tmpdir, "points_raw.csv")
-    raw_df.to_csv(points_raw_path, index=False)
-
-    # ---- 3) points_truth (lokal / Debug) ----
-    truth_df = pd.DataFrame(points_truth).copy()
-    truth_df["ts"] = pd.to_datetime(truth_df["ts"], utc=True).dt.strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
-    points_truth_path = os.path.join(tmpdir, "points_truth.csv")
-    truth_df.to_csv(points_truth_path, index=False)
-
-    # ---- 4) route_segments (Referenztabelle) ----
-    seg_rows = []
-    for r in routes:
-        n = len(r.waypoints)
-        for i, limit in enumerate(r.limits):
-            x0, y0 = r.waypoints[i]
-            x1, y1 = r.waypoints[(i + 1) % n]
-            seg_rows.append({
-                "route_id": r.route_id,
-                "segment_id": i,
-                "x_start": x0, "y_start": y0,
-                "x_end": x1,   "y_end": y1,
-                "limit_kmh": limit,
-            })
-    route_segments_path = os.path.join(tmpdir, "route_segments.csv")
-    pd.DataFrame(seg_rows).to_csv(route_segments_path, index=False)
-
-    # ---- 5) trips.csv ----
-    trips_df = pd.DataFrame(trips).copy()
-    if not trips_df.empty:
-        trips_df["start_ts"] = pd.to_datetime(
-            trips_df["start_ts"], utc=True
-        ).dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        trips_df["end_ts"] = pd.to_datetime(
-            trips_df["end_ts"], utc=True
-        ).dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    trips_path = os.path.join(tmpdir, "trips.csv")
-    trips_df.to_csv(trips_path, index=False)
-
-    # ---- 6) map.png (optional) ----
-    map_path = os.path.join(tmpdir, "map.png")
-    try:
-        generate_map(routes, raw_df, map_path)
-    except Exception as e:  # pragma: no cover
-        logging.warning(f"Map generation failed: {e}")
-
-    # ---- 7) Upload nach ADLS Gen2 ----
-    run_prefix = f"raw/vehicle/points/run_{seed}"
-    uploads = [
-        (points_raw_path,     f"{run_prefix}/points_raw.csv"),
-        (points_truth_path,   f"{run_prefix}/points_truth.csv"),
-        (trips_path,          f"{run_prefix}/trips.csv"),
-        (map_path,            f"{run_prefix}/map.png"),
-        (route_segments_path, "raw/vehicle/route_segments/route_segments.csv"),
-    ]
-    for local, remote in uploads:
-        try:
-            upload_to_azure(local, remote)
-        except Exception as e:
-            logging.error(f"Upload failed {local} -> {remote}: {e}")
-
-    logging.info(
-        f"[{FUNCTION_NAME}] Done. {len(points_truth)} points, "
-        f"{len(trips)} trips uploaded under {run_prefix}/"
-    )
+if __name__ == "__main__":
+    # Lokaler Start im Codespace: python VehicleDataGenerator/__init__.py
+    logging.basicConfig(level=logging.INFO)
+    main(None)  # type: ignore[arg-type]
